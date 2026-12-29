@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CONFIG_FILE = Path.home() / ".config" / "meross-light.json"
+CLOUD_URL = "https://iotx-eu.meross.com"
+CLOUD_SIGNING_SECRET = "23x17ahWarFH6w29"
+STATUS_OK = 0
+STATUS_REDIRECT_REGION = 1030
+STATUS_MFA_REQUIRED = 1033
+CAPACITY_RGB, CAPACITY_TEMPERATURE, CAPACITY_LUMINANCE = 1, 2, 4
+
+
+def compute_md5(text):
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+def post_json(url, body, headers=None):
+    request = urllib.request.Request(
+        url, json.dumps(body).encode(), {"Content-Type": "application/json", **(headers or {})}
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def post_to_cloud(base_url, path, params, token=""):
+    encoded_params = base64.b64encode(json.dumps(params).encode()).decode()
+    timestamp = int(time.time() * 1000)
+    nonce = secrets.token_hex(8).upper()
+    body = {
+        "params": encoded_params,
+        "sign": compute_md5(f"{CLOUD_SIGNING_SECRET}{timestamp}{nonce}{encoded_params}"),
+        "timestamp": timestamp,
+        "nonce": nonce,
+    }
+    headers = {
+        "Authorization": f"Basic {token}".strip(),
+        "vender": "meross",
+        "AppType": "MerossIOT",
+        "AppVersion": "0.4.0",
+        "AppLanguage": "EN",
+        "User-Agent": "MerossIOT/0.4.0",
+    }
+    return post_json(base_url + path, body, headers)
+
+
+def login():
+    host = input("Light hostname or IP: ").strip()
+    params = {
+        "email": input("Meross email: ").strip(),
+        "password": compute_md5(getpass.getpass("Meross password: ")),
+        "accountCountryCode": "us",
+        "encryption": 1,
+        "agree": 0,
+        "mobileInfo": {
+            "deviceModel": "", "mobileOsVersion": "", "mobileOs": "", "uuid": secrets.token_hex(16), "carrier": "",
+        },
+    }
+    base_url = CLOUD_URL
+    response = post_to_cloud(base_url, "/v1/Auth/signIn", params)
+    if response["apiStatus"] == STATUS_REDIRECT_REGION:
+        domain = response["data"]["domain"]
+        base_url = domain if domain.startswith("https://") else f"https://{domain}"
+        response = post_to_cloud(base_url, "/v1/Auth/signIn", params)
+    if response["apiStatus"] == STATUS_MFA_REQUIRED:
+        params["mfaCode"] = input("Two-factor code: ").strip()
+        response = post_to_cloud(base_url, "/v1/Auth/signIn", params)
+    if response["apiStatus"] != STATUS_OK:
+        sys.exit(f"Login failed: {response.get('info') or 'no reason given'} (status {response['apiStatus']})")
+
+    CONFIG_FILE.parent.mkdir(exist_ok=True)
+    CONFIG_FILE.unlink(missing_ok=True)
+    with os.fdopen(os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as config_file:
+        json.dump({"host": host, "key": response["data"]["key"]}, config_file)
+    print(f"Hostname and device key saved to {CONFIG_FILE}")
+    post_to_cloud(base_url, "/v1/Profile/logout", {}, response["data"]["token"])
+
+
+def read_config():
+    if not CONFIG_FILE.exists():
+        sys.exit("No device key yet. Run: meross-light login")
+    return json.loads(CONFIG_FILE.read_text())
+
+
+def send_command(host, method, namespace, payload):
+    message_id = secrets.token_hex(16)
+    timestamp = int(time.time())
+    message = {
+        "header": {
+            "messageId": message_id,
+            "method": method,
+            "from": f"http://{host}/config",
+            "namespace": namespace,
+            "timestamp": timestamp,
+            "payloadVersion": 1,
+            "sign": compute_md5(f"{message_id}{read_config()['key']}{timestamp}"),
+        },
+        "payload": payload,
+    }
+    try:
+        response = post_json(f"http://{host}/config", message)
+    except (urllib.error.URLError, TimeoutError) as error:
+        sys.exit(f"Cannot reach the light at {host}: {error}. Is it powered on?")
+    if response["header"]["method"] == "ERROR":
+        sys.exit(f"The light refused the command: {response['payload']['error']}")
+    return response["payload"]
+
+
+def set_power(host, is_on):
+    send_command(host, "SET", "Appliance.Control.ToggleX", {"togglex": {"channel": 0, "onoff": int(is_on)}})
+
+
+def set_light(host, capacity, **values):
+    send_command(host, "SET", "Appliance.Control.Light",
+                 {"light": {"channel": 0, "gradual": 0, "capacity": capacity, **values}})
+
+
+def print_status(host):
+    digest = send_command(host, "GET", "Appliance.System.All", {})["all"]["digest"]
+    light = digest["light"]
+    is_on = any(channel["channel"] == 0 and channel["onoff"] for channel in digest["togglex"])
+    print(f"power:       {'on' if is_on else 'off'}")
+    print(f"brightness:  {light.get('luminance')}%")
+    print(f"temperature: {light.get('temperature')} (1 warm - 100 cool)")
+    print(f"color:       #{light.get('rgb', 0):06x}")
+    print(f"mode:        {'color' if light.get('capacity', 0) & CAPACITY_RGB else 'white'}")
+
+
+def to_percent(text):
+    value = int(text)
+    if not 1 <= value <= 100:
+        raise argparse.ArgumentTypeError("must be between 1 and 100")
+    return value
+
+
+def to_rgb(text):
+    digits = text.lstrip("#")
+    if len(digits) != 6:
+        raise argparse.ArgumentTypeError("must look like ff8800")
+    return int(digits, 16)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Control a Meross light over the local network")
+    parser.add_argument("--host", help="hostname or IP of the light, instead of the one saved at login")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("login", help="fetch the device key from your Meross account (once)")
+    for name in ("on", "off", "status"):
+        commands.add_parser(name)
+    commands.add_parser("brightness").add_argument("value", type=to_percent, help="1-100")
+    commands.add_parser("temperature").add_argument("value", type=to_percent, help="1 warm - 100 cool")
+    commands.add_parser("color").add_argument("value", type=to_rgb, help="hex, e.g. ff8800")
+    args = parser.parse_args()
+
+    if args.command == "login":
+        login()
+        return
+    host = args.host or read_config()["host"]
+    if args.command in ("on", "off"):
+        set_power(host, args.command == "on")
+    elif args.command == "status":
+        print_status(host)
+    elif args.command == "brightness":
+        set_light(host, CAPACITY_LUMINANCE, luminance=args.value)
+    elif args.command == "temperature":
+        set_light(host, CAPACITY_TEMPERATURE, temperature=args.value)
+    elif args.command == "color":
+        set_light(host, CAPACITY_RGB, rgb=args.value)
+
+
+if __name__ == "__main__":
+    main()
